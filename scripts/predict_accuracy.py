@@ -42,6 +42,7 @@ warnings.filterwarnings("ignore")
 LOOKBACKS = {"1m": [1, 2, 3, 5, 10, 15, 30, 60, 240],
              "1h": [1, 2, 3, 6, 12, 24, 72, 168],
              "1d": [1, 2, 3, 7, 14, 30, 60, 90, 180]}
+FINE_TICK = 0.0001        # price step under 0.01% of price
 MODELS = ["always up", "majority", "momentum", "reversal", "logistic", "boosted trees"]
 
 
@@ -100,10 +101,12 @@ def panel(name: str, h: dict, syms: list[str]) -> pd.DataFrame:
             continue
         f = features(df, btc, bar, ahead)
         f["coin"] = s[:-4]
+        steps = df["close"].diff().abs()
+        f["tick"] = steps[steps > 0].quantile(0.01) / df["close"]      # smallest price step, as a share
         parts.append(f)
     p = pd.concat(parts)
     p = p[p["fwd"].notna() & (p["fwd"] != 0)]                          # ties (no price change) dropped
-    feat = [c for c in p.columns if c not in ("fwd", "mom_sign", "coin")]
+    feat = [c for c in p.columns if c not in ("fwd", "mom_sign", "coin", "tick")]
     p = p.dropna(subset=[c for c in feat if not c.startswith("sma_200")])
     p[feat] = p[feat].astype("float32")
     p["y"] = (p["fwd"] > 0).astype("int8")
@@ -143,7 +146,7 @@ def fit_predict(train: pd.DataFrame, test: pd.DataFrame, feat: list[str]) -> dic
 
 
 def walk_forward(p: pd.DataFrame, bar: str, ahead: int, v: dict):
-    feat = [c for c in p.columns if c not in ("fwd", "mom_sign", "coin", "y")]
+    feat = [c for c in p.columns if c not in ("fwd", "mom_sign", "coin", "y", "tick")]
     times = np.array(sorted(p.index.unique()))
     blks, hstart = blocks(times, v)
     gap = pd.Timedelta(milliseconds=STEP_MS[bar] * ahead)
@@ -155,7 +158,7 @@ def walk_forward(p: pd.DataFrame, bar: str, ahead: int, v: dict):
         if len(test) == 0 or train["y"].nunique() < 2:
             continue
         pr = fit_predict(train, test, feat)
-        r = test[["coin", "fwd", "y"]].copy()
+        r = test[["coin", "fwd", "y", "tick"]].copy()
         for m in MODELS:
             r[m] = pr[m]
         res.append(r)
@@ -190,11 +193,16 @@ def score(r: pd.DataFrame, model: str, ahead: int, cost: float, mask=None) -> di
     acc, lo, hi = clustered(correct, ahead)
     up = r["y"].mean()
     signed = np.where(pred_up, r["fwd"], -r["fwd"])                      # long if up, short if down
-    longs = r.loc[pred_up, "fwd"]
+    # Each round trip pays the fee plus at least one price step (buy at the ask, sell at the bid).
+    rt = cost + r["tick"].values
+    longs = np.expm1(r.loc[pred_up, "fwd"].values) - rt[pred_up.values]
     return {"n": len(r), "acc": acc, "lo": lo, "hi": hi, "up_share": up,
             "best_constant": max(up, 1 - up),
-            "ls_net": 100 * (np.mean(np.expm1(signed)) - cost),          # % per call, after costs
-            "long_net": 100 * (np.expm1(longs).mean() - cost) if len(longs) else np.nan,
+            "ls_net": 100 * np.mean(np.expm1(signed) - rt),              # % per call, after costs
+            "long_net": 100 * longs.mean() if len(longs) else np.nan,
+            "up_calls": pred_up.mean(),
+            "acc_up": (r.loc[pred_up, "y"] == 1).mean() if pred_up.any() else np.nan,
+            "acc_down": (r.loc[~pred_up, "y"] == 0).mean() if (~pred_up).any() else np.nan,
             "all_mean": 100 * np.expm1(r["fwd"]).mean(),
             "abs_move": 100 * np.expm1(r["fwd"].abs()).median()}
 
@@ -206,6 +214,10 @@ def lucky_coins(r: pd.DataFrame, model: str, ahead: int, target: float) -> tuple
     n_eff = (c["count"] / max(ahead, 1)).clip(lower=1).round().astype(int)
     expected = float(sum(sst.binom.sf(np.ceil(target * n) - 1, n, 0.5) for n in n_eff))
     return int((c["mean"] >= target).sum()), expected, c["mean"].sort_values(ascending=False)
+
+
+def sp(x):
+    return "n/a" if x is None or (isinstance(x, float) and np.isnan(x)) else f"{x:+.3f}%"
 
 
 def pct(x, d=1):
@@ -235,6 +247,12 @@ def run_horizon(name: str, h: dict, syms: list[str], c: dict) -> tuple[list[str]
         sel[q] = (score(val, chosen, ahead, cost, mv), score(hold, chosen, ahead, cost, mh))
 
     n_lucky, exp_lucky, per_coin = lucky_coins(hold, chosen, ahead, target)
+    fine_v, fine_h = val["tick"] < FINE_TICK, hold["tick"] < FINE_TICK
+    fine = score(hold, chosen, ahead, cost, fine_h)
+    fine_sel = None
+    if 0.02 in sel and fine_h.any():
+        thr = (val[chosen] - 0.5).abs().quantile(0.98)
+        fine_sel = score(hold, chosen, ahead, cost, fine_h & ((hold[chosen] - 0.5).abs() >= thr))
 
     L = [f"### {name} ahead ({bar} bars)", "",
          f"Data: {p['coin'].nunique()} coins, {len(p):,} calls, {p.index.min():%Y-%m-%d %H:%M} to "
@@ -243,24 +261,35 @@ def run_horizon(name: str, h: dict, syms: list[str], c: dict) -> tuple[list[str]
          f"(round-trip cost {100 * cost:.2f}%).", "",
          f"Hold-out: {pct(sh['always up']['up_share'])} of calls went up, so the best constant guess "
          f"(chosen with hindsight) already scores {pct(sh['always up']['best_constant'])}.", "",
-         "| Model | Validation acc. | Hold-out acc. | 95% range | Long/short % per call after costs |",
-         "|---|---:|---:|---|---:|"]
+         "| Model | Validation acc. | Hold-out acc. | 95% range | Calls 'up' | Right when 'up' | Right when 'down' "
+         "| Long/short % per call after costs | Spot long-only % per buy after costs |",
+         "|---|---:|---:|---|---:|---:|---:|---:|---:|"]
     for m in MODELS:
         s, v = sh[m], sv[m]
         tag = " **(chosen on validation)**" if m == chosen else ""
         L.append(f"| {m}{tag} | {pct(v['acc'])} | {pct(s['acc'])} | {pct(s['lo'])} to {pct(s['hi'])} "
-                 f"| {s['ls_net']:+.3f}% |")
+                 f"| {pct(s['up_calls'], 0)} | {pct(s['acc_up'])} | {pct(s['acc_down'])} "
+                 f"| {sp(s['ls_net'])} | {sp(s['long_net'])} |")
     L.append("")
     if sel:
         L += ["Only the most confident calls of the chosen model (threshold fixed on validation):", "",
-              "| Calls kept | Validation acc. | Hold-out acc. | Hold-out 95% range | Hold-out calls | Long/short % after costs |",
-              "|---|---:|---:|---|---:|---:|"]
+              "| Calls kept | Validation acc. | Hold-out acc. | Hold-out 95% range | Hold-out calls | Calls 'up' "
+              "| Right when 'up' | Right when 'down' | Long/short % after costs | Spot long-only % after costs |",
+              "|---|---:|---:|---|---:|---:|---:|---:|---:|---:|"]
         for q, (a, b) in sel.items():
             if b["n"]:
                 L.append(f"| top {int(q * 100)}% | {pct(a['acc'])} | {pct(b['acc'])} | {pct(b['lo'])} to "
-                         f"{pct(b['hi'])} | {b['n']:,} | {b['ls_net']:+.3f}% |")
+                         f"{pct(b['hi'])} | {b['n']:,} | {pct(b['up_calls'], 0)} | {pct(b['acc_up'])} "
+                         f"| {pct(b['acc_down'])} | {sp(b['ls_net'])} | {sp(b['long_net'])} |")
         L.append("")
     top = ", ".join(f"{k} {pct(x, 0)}" for k, x in per_coin.head(5).items())
+    nf = hold.loc[fine_h, "coin"].nunique()
+    if fine["n"]:
+        L += [f"Fine-tick coins only ({nf} coins whose price step is under {100 * FINE_TICK:.2f}% of price, "
+              f"so a one-step bounce can't pass for a forecast): hold-out {pct(fine['acc'])} "
+              f"({pct(fine['lo'])} to {pct(fine['hi'])}), {sp(fine['ls_net'])} per call after costs"
+              + (f"; most confident 2%: {pct(fine_sel['acc'])} on {fine_sel['n']:,} calls, "
+                 f"{sp(fine_sel['ls_net'])} after costs" if fine_sel and fine_sel["n"] else "") + ".", ""]
     L += [f"Coins at or above {pct(target, 0)} on their own in the hold-out: **{n_lucky}** of "
           f"{len(per_coin)}; a coin-flip would put about **{exp_lucky:.1f}** there by luck. Best: {top}.", ""]
 
@@ -268,17 +297,31 @@ def run_horizon(name: str, h: dict, syms: list[str], c: dict) -> tuple[list[str]
     reached = s["acc"] >= target
     solid = reached and s["lo"] >= target and s["acc"] > s["best_constant"]
     best_sel = max((b for _, b in sel.values() if b["n"]), key=lambda b: b["acc"], default=None)
+    sel_real = [(q, a, b) for q, (a, b) in sel.items()
+                if b["n"] and a["acc"] >= target and b["lo"] >= target]
+    profit = [b for _, _, b in sel_real if max(b["ls_net"], np.nan_to_num(b["long_net"], nan=-1)) > 0]
+    sel_status = "no" if not sel_real else ("accuracy yes, profit after costs YES" if profit
+                                            else "accuracy yes, but loses money after costs")
+    sel_note = ("Confident-call subset reaches 62% on BOTH validation and hold-out: "
+                + ", ".join(f"top {int(q * 100)}% ({pct(b['acc'])}, {b['n']:,} calls, "
+                            f"{sp(b['ls_net'])} long/short and {sp(b['long_net'])} long-only per call after costs)"
+                            for q, a, b in sel_real)
+                + (". It makes money after costs." if profit else
+                   ". It LOSES money after fees and spread: the moves it calls are smaller than the cost of trading them.")
+                if sel_real else
+                "No confident-call subset reached 62% on validation AND hold-out, so any high hold-out "
+                "figure above is not evidence of skill (it was not there when the threshold was chosen).")
     verdict = ("PASSES: above 62% with the whole 95% range above it, and better than the best constant guess"
                if solid else
                "REACHED 62% but not convincingly (range dips below it, or a constant guess did as well)"
                if reached else f"FAILS: {pct(s['acc'])} on the hold-out")
-    L += [f"**Verdict for {name}:** {verdict}.", ""]
+    L += [f"**Verdict for {name}:** {verdict}. {sel_note}", ""]
     summary = {"horizon": name, "model": chosen, "acc": s["acc"], "lo": s["lo"], "hi": s["hi"],
                "best_constant": s["best_constant"], "ls_net": s["ls_net"],
                "sel_acc": best_sel["acc"] if best_sel else np.nan,
                "sel_n": best_sel["n"] if best_sel else 0,
                "sel_net": best_sel["ls_net"] if best_sel else np.nan,
-               "lucky": n_lucky, "lucky_expected": exp_lucky, "verdict": verdict.split(":")[0]}
+               "sel_pass": sel_status, "lucky": n_lucky, "lucky_expected": exp_lucky, "verdict": verdict.split(":")[0]}
     print("\n".join(L), flush=True)
     return L, summary
 
@@ -301,14 +344,28 @@ def main():
             f"Universe: {len(syms)} coins (top Binance USDT pairs by 24h dollar volume with daily history "
             f"from {c['universe']['min_history_start']}; stablecoins, gold and wrapped coins excluded): "
             f"{' '.join(s[:-4] for s in syms)}.", "",
+            "How to read this:",
+            "- **Hold-out acc.** is the share of up/down calls that were right in the last 25% of time, "
+            "which nothing was tuned on. 50% is a coin flip.",
+            "- **Best constant guess** is what you'd score by always saying 'down' (or always 'up') "
+            "in that period, chosen with hindsight. In a falling market this is well above 50%, so "
+            "a model must beat it, not 50%.",
+            "- **95% range** treats all coins at the same moment as one call, because they move together.",
+            "- **Long/short after costs** assumes you can short; this repo trades spot only, so also check "
+            "the long-only column in the detail. Costs are the fee plus one price step of spread.",
+            "- A **confident-call subset** only counts if it was already at 62% on validation, when its "
+            "threshold was set. A high hold-out figure that wasn't there before is luck or a market regime.",
+            "",
             "## Summary (hold-out: the last 25% of time, never used for choosing)", "",
             "| Horizon | Model chosen on validation | Hold-out acc. | 95% range | Best constant guess | "
-            "Long/short % per call after 0.2% costs | Most confident calls: acc. (calls, % after costs) | Verdict |",
-            "|---|---|---:|---|---:|---:|---|---|"]
+            "Long/short % per call after 0.2% costs | Best confident-call subset on hold-out: acc. (calls, % after costs) "
+            "| Subset 62%+ on validation AND hold-out? | Verdict (all calls) |",
+            "|---|---|---:|---|---:|---:|---|---|---|"]
     for s in summ:
-        sel = (f"{pct(s['sel_acc'])} ({s['sel_n']:,}, {s['sel_net']:+.3f}%)" if s["sel_n"] else "n/a")
+        sel = (f"{pct(s['sel_acc'])} ({s['sel_n']:,}, {sp(s['sel_net'])})" if s["sel_n"] else "n/a")
         head.append(f"| {s['horizon']} | {s['model']} | {pct(s['acc'])} | {pct(s['lo'])} to {pct(s['hi'])} | "
-                    f"{pct(s['best_constant'])} | {s['ls_net']:+.3f}% | {sel} | {s['verdict']} |")
+                    f"{pct(s['best_constant'])} | {sp(s['ls_net'])} | {sel} | "
+                    f"{s['sel_pass']} | {s['verdict']} |")
     head.append("")
     if "--no-write" not in sys.argv:
         out = ROOT / "research" / f"prediction-accuracy-{date.today()}.md"
