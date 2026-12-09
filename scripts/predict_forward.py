@@ -24,11 +24,26 @@ from predict_data import cfg, load, universe
 
 LOG = ROOT / "journal" / "forecasts.csv"
 COLS = ["made", "horizon", "coin", "close", "p_up", "call", "confident", "model", "due",
-        "due_close", "move_pct", "correct"]
+        "due_close", "move_pct", "vs_median_pct", "correct"]
+# Calls recorded each day. 'relative' asks whether the coin will beat the median coin of the 60
+# (the market's direction removed): the one variant that held up on both halves in
+# research/prediction-iterations.md. The others are the plain up/down calls.
+TESTS = {"1d": ("1d", "direction", "boosted trees"),
+         "7d": ("7d", "direction", "boosted trees"),
+         "30d": ("30d", "direction", "boosted trees"),
+         "30d-rel": ("30d", "relative", "logistic")}
+
+
+def days(test: str) -> int:
+    return int(str(test).split("d")[0])
 
 
 def read() -> pd.DataFrame:
-    return pd.read_csv(LOG) if LOG.exists() else pd.DataFrame(columns=COLS)
+    log = pd.read_csv(LOG) if LOG.exists() else pd.DataFrame(columns=COLS)
+    for col in COLS:
+        if col not in log:
+            log[col] = np.nan
+    return log
 
 
 def score_due(log: pd.DataFrame, closes: dict) -> pd.DataFrame:
@@ -39,7 +54,17 @@ def score_due(log: pd.DataFrame, closes: dict) -> pd.DataFrame:
             continue
         move = np.log(c[due] / log.at[i, "close"])
         log.at[i, "due_close"], log.at[i, "move_pct"] = c[due], 100 * np.expm1(move)
-        log.at[i, "correct"] = np.nan if move == 0 else float((move > 0) == (log.at[i, "call"] == "up"))
+        if log.at[i, "call"] in ("up", "down"):
+            log.at[i, "correct"] = np.nan if move == 0 else float((move > 0) == (log.at[i, "call"] == "up"))
+    # Relative calls: scored against the median coin of the same day's cohort, once all are known.
+    rel = log[log["call"].isin(["beat", "lag"]) & log["correct"].isna()]
+    for _, g in rel.groupby(["made", "horizon"]):
+        if g["move_pct"].isna().any():
+            continue
+        lm = np.log1p(g["move_pct"] / 100)
+        vs = lm - lm.median()
+        log.loc[g.index, "vs_median_pct"] = 100 * np.expm1(vs)
+        log.loc[g.index, "correct"] = np.where(vs == 0, np.nan, ((vs > 0) == (g["call"] == "beat")).astype(float))
     return log
 
 
@@ -50,14 +75,12 @@ def scorecard(log: pd.DataFrame):
         return
     print("Scorecard (calls whose outcome is known):")
     for hz, g in done.groupby("horizon"):
-        days = int(str(hz).rstrip("d"))
         s = g.set_index(pd.to_datetime(g["made"]))["correct"]
-        acc, lo, hi = clustered(s, days)
-        up = (g["move_pct"] > 0).mean()
-        conf = g[g["confident"]]
+        acc, lo, hi = clustered(s, days(hz))
+        up = (g["move_pct"] > 0).mean() if not hz.endswith("rel") else 0.5
+        conf = g[g["confident"].astype(str) == "True"]
         line = (f"  {hz}: {pct(acc)} right ({pct(lo)} to {pct(hi)}) on {len(g)} calls over "
-                f"{g['made'].nunique()} days; always-{'up' if up >= .5 else 'down'} would have scored "
-                f"{pct(max(up, 1 - up))}")
+                f"{g['made'].nunique()} days; the best constant guess would have scored {pct(max(up, 1 - up))}")
         if len(conf):
             line += f"; confident calls {pct(conf['correct'].mean())} on {len(conf)}"
         print(line)
@@ -72,27 +95,26 @@ def main():
     log = score_due(read(), closes)
     if "--score-only" not in sys.argv:
         rows = []
-        for hz, h in c["horizons"].items():
-            if h["bar"] != "1d":
-                continue
-            fw = c.get("forward", {}).get(hz, {})
-            p, latest = panel(hz, h, syms, target="direction", funding=fw.get("funding", False),
-                              keep_latest=True)
+        for test, (hz, target, model) in TESTS.items():
+            h = c["horizons"][hz]
+            p, latest = panel(hz, h, syms, target=target, keep_latest=True)
             made = latest.index.max()
             today = latest[latest.index == made]
-            if ((log["made"] == str(made.date())) & (log["horizon"] == hz)).any():
+            if ((log["made"] == str(made.date())) & (log["horizon"] == test)).any():
                 continue
             train = p[p.index + pd.Timedelta(days=h["ahead"]) <= made].iloc[-c["validation"]["max_train_rows"]:]
-            model = fw.get("model", "boosted trees")
             pr = fit_predict(train, today, feature_cols(p))[model]
+            if target == "relative":            # rank within the day: half 'beat', half 'lag'
+                pr = pr - np.median(pr) + 0.5
             conf = np.abs(pr - 0.5)
             top = conf >= np.quantile(conf, 0.9)
             for (_, row), pu, t in zip(today.iterrows(), pr, top):
-                rows.append({"made": str(made.date()), "horizon": hz, "coin": row["coin"],
+                call = ("up" if pu > 0.5 else "down") if target == "direction" else ("beat" if pu > 0.5 else "lag")
+                rows.append({"made": str(made.date()), "horizon": test, "coin": row["coin"],
                              "close": closes[row["coin"]][made], "p_up": round(float(pu), 4),
-                             "call": "up" if pu > 0.5 else "down", "confident": bool(t), "model": model,
+                             "call": call, "confident": bool(t), "model": model,
                              "due": str((made + pd.Timedelta(days=h["ahead"])).date())})
-            print(f"{hz}: {len(today)} calls made on the {made.date()} close, due {rows[-1]['due']}; "
+            print(f"{test}: {len(today)} calls made on the {made.date()} close, due {rows[-1]['due']}; "
                   f"{(pr > 0.5).mean():.0%} up. Confident: "
                   + ", ".join(f"{r['coin']} {r['call']}" for r in rows[-len(today):] if r["confident"]))
         log = pd.concat([log, pd.DataFrame(rows)], ignore_index=True) if rows else log

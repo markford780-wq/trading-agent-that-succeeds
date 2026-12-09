@@ -137,9 +137,20 @@ goal; profit after costs and survivable drawdowns are.** Ways to go further, all
 order-book depth and real bid/ask quotes (to remove the bounce effect), funding and open interest for the
 7–30 day horizons, and a maker-only (limit order) cost model for the minute horizon.
 
+**Test, learn, repeat** ([`research/prediction-iterations.md`](research/prediction-iterations.md)): 17 logged
+variants, then one test on unseen December minute data (the lockbox).
+- **1-minute confident calls: 78.9% right on the lockbox, and still −0.2% per trade after costs.** The
+  62% target is real there, but it doesn't make money.
+- Longer intraday horizons, fine-step coins and funding rates all failed.
+- One candidate held up on both halves of the development data: **"will this coin beat the median coin
+  over 30 days?"**, ranked within each day. All calls 56%; the most confident 10% were 58% then 69%.
+  It isn't proven: it's now in a **forward test**, with calls written down before the outcome exists.
+
 ```bash
 python scripts/predict_data.py            # pick the universe and download candles (cached in data/cache)
 python scripts/predict_accuracy.py        # all horizons; or e.g. python scripts/predict_accuracy.py 1m 30d
+python scripts/predict_iterate.py         # rerun the logged experiments (appends to research/prediction-iterations.csv)
+python scripts/predict_forward.py         # daily, after 00:20 UTC: score due calls, record today's in journal/forecasts.csv
 ```
 
 ## Position sizing

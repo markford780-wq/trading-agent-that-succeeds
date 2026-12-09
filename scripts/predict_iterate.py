@@ -49,6 +49,9 @@ EXPERIMENTS = {
     "r2-1d-rel": ("r2", "1d", {"target": "relative"}, "Beat the median coin"),
     "r2-7d-rel": ("r2", "7d", {"target": "relative"}, "Beat the median coin"),
     "r2-30d-rel": ("r2", "30d", {"target": "relative"}, "Beat the median coin"),
+    "r4-30d-rel-ranked": ("r4", "30d", {"target": "relative", "ranked": True},
+                          "Beat the median coin, calls ranked within each day (half 'beat', half 'lag')"),
+    "r4-7d-rel-ranked": ("r4", "7d", {"target": "relative", "ranked": True}, "Same, 7 days"),
     "r3-1d-fund": ("r3", "1d", {"funding": True}, "Add perpetual funding rates"),
     "r3-7d-fund": ("r3", "7d", {"funding": True}, "Add perpetual funding rates"),
     "r3-30d-fund": ("r3", "30d", {"funding": True}, "Add perpetual funding rates"),
@@ -94,6 +97,9 @@ def run(name: str, c: dict) -> dict:
     print(f"\n=== {name}: {what} ({len(syms)} coins) ===", flush=True)
     p = panel(hz, h, syms, target=opts.get("target", "direction"), funding=opts.get("funding", False))
     r, _ = walk_forward(p, h["bar"], h["ahead"], c["validation"])
+    if opts.get("ranked"):   # centre each moment's predictions: only the ranking between coins counts
+        for m in ("logistic", "boosted trees"):
+            r[m] = r[m] - r.groupby(level=0)[m].transform("median") + 0.5
     choose, measure = r[r["segment"] == "validation"], r[r["segment"] == "holdout"]
     model = max(["logistic", "boosted trees"], key=lambda m: score(choose, m, h["ahead"], cost)["acc"])
     allc = score(measure, model, h["ahead"], cost)
