@@ -87,29 +87,78 @@ def features(df: pd.DataFrame, btc: pd.DataFrame, bar: str, ahead: int) -> pd.Da
         h = df.index.hour + df.index.minute / 60
         f["hour_sin"], f["hour_cos"] = np.sin(2 * np.pi * h / 24), np.cos(2 * np.pi * h / 24)
     f["fwd"] = lr.shift(-ahead) - lr                                    # the thing being predicted
-    f["mom_sign"] = np.sign(lr - lr.shift(ahead))                       # for the momentum baseline
+    f["mom"] = lr - lr.shift(ahead)
+    f["mom_sign"] = np.sign(f["mom"])                                   # for the momentum baseline
     return f.replace([np.inf, -np.inf], np.nan)
 
 
-def panel(name: str, h: dict, syms: list[str]) -> pd.DataFrame:
+NAN_OK = ("sma_200", "fund_")   # features allowed to be missing (short history, no perpetual)
+SKIP = ("fwd", "mom", "mom_sign", "coin", "tick", "y")
+
+
+def feature_cols(p: pd.DataFrame) -> list[str]:
+    return [c for c in p.columns if c not in SKIP]
+
+
+def funding_features(symbol: str, idx) -> pd.DataFrame:
+    """Perpetual funding (what longs pay shorts), lagged a day so only published values are used."""
+    from common import funding_history
+    try:
+        fu = funding_history(symbol)
+    except Exception:
+        return pd.DataFrame(index=idx)
+    fu.index = pd.to_datetime(fu.index).tz_localize("UTC") + pd.Timedelta(days=1)
+    fu = fu.reindex(idx)
+    return pd.DataFrame({"fund_1d": fu, "fund_7d": fu.rolling(7, min_periods=3).mean(),
+                         "fund_z": (fu.rolling(7, min_periods=3).mean() - fu.rolling(90, min_periods=30).mean())
+                         / fu.rolling(90, min_periods=30).std()}, index=idx)
+
+
+def panel(name: str, h: dict, syms: list[str], target: str = "direction", funding: bool = False,
+          lockbox: tuple[str, str] | None = None, keep_latest: bool = False) -> pd.DataFrame:
+    """One row per coin per bar. target 'direction': did it go up? 'relative': did it beat the
+    median coin over the same window (market direction removed)? lockbox=(start, end) builds the
+    rows for those unseen minute days instead, using earlier data only to warm up the features."""
+    from predict_data import load_lockbox
     bar, ahead = h["bar"], h["ahead"]
-    btc = load("BTCUSDT", bar)
+
+    def get(s):
+        df = load(s, bar)
+        if lockbox:
+            df = pd.concat([df.iloc[-2000:], load_lockbox(s, *lockbox)])
+            df = df[~df.index.duplicated()].sort_index()
+        return df
+
+    btc = get("BTCUSDT")
     parts = []
     for s in syms:
-        df = load(s, bar)
+        df = get(s)
         if len(df) < 500:
             continue
         f = features(df, btc, bar, ahead)
+        if funding and bar == "1d":
+            f = f.join(funding_features(s, f.index))
         f["coin"] = s[:-4]
         steps = df["close"].diff().abs()
         f["tick"] = steps[steps > 0].quantile(0.01) / df["close"]      # smallest price step, as a share
+        if lockbox:
+            f = f[f.index >= pd.Timestamp(lockbox[0], tz="UTC")]
         parts.append(f)
     p = pd.concat(parts)
-    p = p[p["fwd"].notna() & (p["fwd"] != 0)]                          # ties (no price change) dropped
-    feat = [c for c in p.columns if c not in ("fwd", "mom_sign", "coin", "tick")]
-    p = p.dropna(subset=[c for c in feat if not c.startswith("sma_200")])
+    latest = p[p["fwd"].isna()] if keep_latest else None              # outcome not known yet
+    p = p[p["fwd"].notna()]
+    if target == "relative":
+        p["fwd"] = p["fwd"] - p.groupby(level=0)["fwd"].transform("median")
+        p["mom_sign"] = np.sign(p["mom"] - p.groupby(level=0)["mom"].transform("median"))
+    p = p[p["fwd"] != 0]                                                # ties (no change) dropped
+    feat = feature_cols(p)
+    p = p.dropna(subset=[c for c in feat if not c.startswith(NAN_OK)])
     p[feat] = p[feat].astype("float32")
     p["y"] = (p["fwd"] > 0).astype("int8")
+    if keep_latest:
+        latest = latest.dropna(subset=[c for c in feat if not c.startswith(NAN_OK)])
+        latest[feat] = latest[feat].astype("float32")
+        return p.sort_index(), latest.sort_index()
     return p.sort_index()
 
 
@@ -132,7 +181,7 @@ def fit_predict(train: pd.DataFrame, test: pd.DataFrame, feat: list[str]) -> dic
            "majority": np.full(len(test), float(y.mean() > 0.5)),
            "momentum": (test["mom_sign"].values > 0).astype(float),
            "reversal": (test["mom_sign"].values < 0).astype(float)}
-    lin_feat = [c for c in feat if not c.startswith("sma_200")]           # logistic can't take NaNs
+    lin_feat = [c for c in feat if not c.startswith(NAN_OK)]             # logistic can't take NaNs
     lt = train[lin_feat].notna().all(axis=1).values
     lo = make_pipeline(StandardScaler(), LogisticRegression(C=0.05, max_iter=300))
     lo.fit(train.loc[lt, lin_feat], y[lt])
@@ -146,7 +195,7 @@ def fit_predict(train: pd.DataFrame, test: pd.DataFrame, feat: list[str]) -> dic
 
 
 def walk_forward(p: pd.DataFrame, bar: str, ahead: int, v: dict):
-    feat = [c for c in p.columns if c not in ("fwd", "mom_sign", "coin", "y", "tick")]
+    feat = feature_cols(p)
     times = np.array(sorted(p.index.unique()))
     blks, hstart = blocks(times, v)
     gap = pd.Timedelta(milliseconds=STEP_MS[bar] * ahead)

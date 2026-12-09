@@ -115,6 +115,28 @@ def load(symbol: str, bar: str, refresh: bool = False) -> pd.DataFrame:
     return df
 
 
+def load_lockbox(symbol: str, start: str, end: str) -> pd.DataFrame:
+    """Minute bars from daily archive files, for days the study has never seen (the lockbox)."""
+    path = PCACHE / f"{symbol}_1m_lockbox_{start}_{end}.parquet"
+    if path.exists():
+        return pd.read_parquet(path)
+    parts = []
+    for d in pd.date_range(start, end, freq="D"):
+        r = _get(f"https://data.binance.vision/data/spot/daily/klines/{symbol}/1m/{symbol}-1m-{d:%Y-%m-%d}.zip")
+        if r is None:
+            continue
+        with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+            raw = pd.read_csv(z.open(z.namelist()[0]), header=None)
+        if not str(raw.iloc[0, 0]).isdigit():
+            raw = raw.iloc[1:]
+        parts.append(_frame(raw.values.tolist()))
+    df = pd.concat(parts) if parts else pd.DataFrame()
+    if len(df):
+        PCACHE.mkdir(parents=True, exist_ok=True)
+        df.to_parquet(path)
+    return df
+
+
 def universe(refresh: bool = False) -> list[str]:
     """Top-N Binance USDT pairs by 24h dollar volume, with daily history from min_history_start.
 
