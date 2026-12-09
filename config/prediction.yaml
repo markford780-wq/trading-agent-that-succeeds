@@ -1,0 +1,30 @@
+# Direction-prediction study (scripts/predict_accuracy.py). Research only: nothing here trades.
+#
+# Question: can any model call the DIRECTION (up/down) of a top-60 coin, out-of-sample,
+# right at least 62% of the time, and does that accuracy survive honest checks?
+
+target_accuracy: 0.62        # the goal being tested, not a promise
+
+universe:
+  size: 60                   # "60 coins by $": top 60 Binance USDT pairs by 24h dollar volume
+  min_history_start: "2023-01-01"   # needs daily candles from here (drops new listings and tokenized stocks)
+  exclude:                   # stablecoins, fiat, gold tokens and wrapped coins: not real price bets
+    [USDC, USD1, RLUSD, U, RWUSD, FDUSD, BFUSD, TUSD, USDP, DAI, USDE, XUSD, EUR, EURI, AEUR,
+     XAUT, PAXG, WBTC, WBETH, BETH, STETH]
+
+horizons:
+  # name: bar size, how many bars ahead, how much history to use
+  1m:  {bar: 1m, ahead: 1,  history: "2 months of minute bars (data.binance.vision)"}
+  1h:  {bar: 1h, ahead: 1,  history: "about 2 years of hourly bars"}
+  1d:  {bar: 1d, ahead: 1,  history: "daily bars since listing"}
+  7d:  {bar: 1d, ahead: 7,  history: "daily bars since listing"}
+  30d: {bar: 1d, ahead: 30, history: "daily bars since listing"}
+
+validation:
+  holdout_fraction: 0.25     # last 25% of time: never used to choose a model or a threshold
+  folds: 8                   # walk-forward retrains ("self-learning"): train on the past, test on the next block
+  first_train_fraction: 0.35 # the first block of time is training only
+  max_train_rows: 1500000    # most recent rows kept per retrain (minute data is large)
+
+costs:
+  round_trip_pct: 0.20       # Binance taker 0.10% each side; Kraken (your exchange) is about 0.80%
