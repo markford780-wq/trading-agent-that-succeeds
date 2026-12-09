@@ -1,3 +1,9 @@
 time,experiment,round,horizon,what,coins,model,acc,acc_lo,best_constant,kept_share,threshold,conf_choose_acc,conf_acc,conf_lo,conf_n,conf_ls_net,conf_long_net,median_move,cost
 2026-12-09 22:48,r0-1m,r0,1m,"Baseline repeated: 1 minute, all coins",60,boosted trees,0.54539,0.54218,0.5011,0.01,0.1663,0.86321,0.87687,0.86916,9843,-0.16306,-0.16204,0.073614,0.2
 2026-12-09 22:50,r1-5m,r1,5m,Longer intraday horizon: do moves outgrow the cost?,60,boosted trees,0.53037,0.52454,0.5086,0.02,0.11192,0.64652,0.68578,0.66112,21170,-0.19078,-0.16496,0.15086,0.2
+2026-12-09 22:54,r1-15m,r1,15m,Longer intraday horizon,60,boosted trees,0.52658,0.5165,0.51221,0.01,0.15181,0.67149,0.63019,0.56841,14932,-0.24655,-0.17909,0.24386,0.2
+2026-12-09 22:55,r1-60m,r1,60m,Longer intraday horizon,60,logistic,0.51871,0.49802,0.51696,0.01,0.10384,0.62933,0.59081,0.52314,15770,-0.11721,-0.27361,0.47022,0.2
+2026-12-09 22:56,r1-4h,r1,4h,Longer intraday horizon (hourly bars),60,boosted trees,0.51981,0.51049,0.51476,0.01,0.18219,0.58167,0.82405,0.74092,449,1.9258,2.6131,0.82404,0.2
+2026-12-09 22:57,r1-5m-fine,r1,5m,Fine-step coins only: no bounce effect,11,logistic,0.52065,0.5142,0.50691,0.01,0.086685,0.55591,0.59801,0.54215,2413,-0.19211,-0.25799,0.11559,0.2
+2026-12-09 22:57,r1-15m-fine,r1,15m,Fine-step coins only,11,logistic,0.52305,0.5127,0.50801,0.1,0.053604,0.55602,0.56405,0.53388,21897,-0.20233,-0.21019,0.19435,0.2
+2026-12-09 22:58,r1-60m-fine,r1,60m,Fine-step coins only,11,boosted trees,0.52568,0.50646,0.51238,0.01,0.19516,0.51953,0.49378,0.25984,1126,0.16392,1.2595,0.39152,0.2
