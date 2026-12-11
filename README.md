@@ -112,6 +112,47 @@ to luck and path. Most results have fewer than 30 trades, which is too few for c
 win less than half their trades and make their money on a few long trends, so expect several small
 losses in a row.
 
+### Can we call direction 62% of the time? (`scripts/predict_accuracy.py`)
+A separate research test, not part of the trading rules. It asks whether any model can call up or down for
+the top 60 coins by Binance dollar volume at 62% or better, out-of-sample, at five horizons: 1 minute, 1 hour,
+1 day, 7 days and 30 days. Features: past returns, volatility, moving-average distance, RSI, volume,
+**order flow** (taker-buy share of volume), BTC's moves and time of day. Models: logistic regression and
+boosted trees, retrained on the past before each block of time ("self-learning"), against simple baselines.
+The model and any confidence threshold are chosen on the validation period, then scored once on the last 25%
+of time. Full results: [`research/prediction-accuracy-2026-12-09.md`](research/prediction-accuracy-2026-12-09.md).
+
+| Horizon | Hold-out accuracy (all calls) | Always guessing the period's majority | Result |
+|---|---:|---:|---|
+| 1 minute | 54.5% | 50.1% | Real but small edge. The most confident 2% of calls are right **80%** of the time, on validation and hold-out alike, yet **lose about 0.17% per trade** after fees and spread: the moves are smaller than the cost. Much of the edge is price "bounce" on coins with coarse price steps; on the 10 fine-step coins the top 2% fell to 61%. |
+| 1 hour | 52.3% | 50.9% | Small edge; confident calls 57%, lose money after costs |
+| 1 day | 50.2% | 52.4% | No edge |
+| 7 days | 54.3% | 56.9% | Worse than always saying "down" |
+| 30 days | 59.0% | 59.6% | Same as always saying "down": the hold-out (Sep 2024 to Nov 2026) was mostly a falling market. A 74–76% "confident" subset appears, but it scored 45–50% on validation and is almost all "down" calls, so it is the market regime, not skill |
+
+**Conclusion:** with free price, volume and order-flow data, 62% is reachable only at the 1-minute horizon, on
+a small subset of calls, and those calls lose money after costs. Nothing reached a profitable 62% at any
+horizon, and the daily-to-monthly horizons are no better than a constant guess. That matches the trend system
+above, which makes money from a few long trends while winning only about 1 in 3 trades: **win rate is not the
+goal; profit after costs and survivable drawdowns are.** Ways to go further, all re-tested with this script:
+order-book depth and real bid/ask quotes (to remove the bounce effect), funding and open interest for the
+7–30 day horizons, and a maker-only (limit order) cost model for the minute horizon.
+
+**Test, learn, repeat** ([`research/prediction-iterations.md`](research/prediction-iterations.md)): 17 logged
+variants, then one test on unseen December minute data (the lockbox).
+- **1-minute confident calls: 78.9% right on the lockbox, and still −0.2% per trade after costs.** The
+  62% target is real there, but it doesn't make money.
+- Longer intraday horizons, fine-step coins and funding rates all failed.
+- One candidate held up on both halves of the development data: **"will this coin beat the median coin
+  over 30 days?"**, ranked within each day. All calls 56%; the most confident 10% were 58% then 69%.
+  It isn't proven: it's now in a **forward test**, with calls written down before the outcome exists.
+
+```bash
+python scripts/predict_data.py            # pick the universe and download candles (cached in data/cache)
+python scripts/predict_accuracy.py        # all horizons; or e.g. python scripts/predict_accuracy.py 1m 30d
+python scripts/predict_iterate.py         # rerun the logged experiments (appends to research/prediction-iterations.csv)
+python scripts/predict_forward.py         # daily, after 00:20 UTC: score due calls, record today's in journal/forecasts.csv
+```
+
 ## Position sizing
 
 `python scripts/levels.py [--equity £]` shows each coin's size: BTC 50%, ETH 30%, satellites 5% of the
