@@ -15,7 +15,7 @@ from datetime import date, datetime, timezone
 import pandas as pd
 import requests
 
-from common import CACHE, load_yaml
+from common import CACHE, ROOT, load_yaml
 
 API = "https://data-api.binance.vision/api/v3"
 VISION = "https://data.binance.vision/data/spot/monthly/klines"
@@ -143,6 +143,9 @@ def universe(refresh: bool = False) -> list[str]:
     Note: chosen with today's volumes, so it is the list of coins that survived and stayed popular
     (survivorship bias). That matters less for direction calls than for returns, but it is not zero.
     """
+    frozen = ROOT / "config" / "prediction_universe.csv"     # fixed list, so every run uses the same 60
+    if frozen.exists() and not refresh:
+        return pd.read_csv(frozen)["symbol"].tolist()
     path = PCACHE / "universe.csv"
     if path.exists() and not refresh:
         return pd.read_csv(path)["symbol"].tolist()
@@ -169,7 +172,8 @@ def universe(refresh: bool = False) -> list[str]:
 
 
 if __name__ == "__main__":
-    syms = universe(refresh=True)
+    # --new re-picks the 60 coins from today's volumes; otherwise the frozen list in config is used
+    syms = universe(refresh="--new" in __import__("sys").argv)
     print(f"Universe ({len(syms)}): {' '.join(s[:-4] for s in syms)}")
     for bar in ("1h", "1m"):
         for i, s in enumerate(syms, 1):
